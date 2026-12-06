@@ -56,6 +56,9 @@ input, select, textarea { font:16px var(--body); color:var(--ink); background:va
 textarea { resize:vertical; }
 .grid2 { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
 .hint { font-size:12.5px; color:var(--muted); margin:0; }
+.okbox { background:color-mix(in srgb, var(--ok) 13%, transparent); border:1px solid color-mix(in srgb, var(--ok) 45%, transparent); color:var(--ink); border-radius:12px; padding:10px 12px; margin:8px 0; } .okbox > b, .okbox .bar b { color:var(--ok); } .okbox .ico { width:15px; height:15px; vertical-align:-2px; }
+.paygo { width:100%; justify-content:center; background:var(--ok); border-color:var(--ok); color:#fff; font-weight:800; font-size:16px; padding:13px; margin-top:8px; } .paygrid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px; } .paygrid .btn { justify-content:center; font-weight:700; }
+.chip.okc { background:color-mix(in srgb, var(--ok) 14%, transparent); color:var(--ok); } .chip .ico { width:11px; height:11px; vertical-align:-1px; }
 .banner { background:var(--soft); border-radius:10px; padding:10px 12px; font-size:13.5px; }
 .row { display:flex; align-items:center; gap:10px; padding:12px 2px; border-top:1px solid var(--line); text-decoration:none; }
 .card > .row:first-of-type, .card > h3 + .row, .card > h4 + .row { border-top:0; }
@@ -298,6 +301,7 @@ window.STANDALONE = true;
       const blob = i.base64Content ? b64ToBlob(i.base64Content, i.contentMimeType) : new Blob([i.textContent || ""], { type: i.contentMimeType || "text/plain" });
       const f = await upload(meta, blob); return Object.assign({ viewUrl: f.webViewLink }, f);
     },
+    async update_file_content(i) { const blob = i.base64Content ? b64ToBlob(i.base64Content, i.contentMimeType) : new Blob([i.textContent || ""], { type: i.contentMimeType || "text/plain" }); const f = await upload(null, blob, i.fileId); return Object.assign({ viewUrl: f.webViewLink }, f); },
     async share_file(i) { const r = await gFetch(`${API}/files/${i.fileId}/permissions?sendNotificationEmail=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: i.role || "reader", type: "user", emailAddress: i.emailAddress }) }); return r.json(); }
   };
   const mcp = { callTool: async (server, tool, input) => { if (!tools[tool]) throw { code: "tool_error", message: "Unknown tool " + tool }; return { payload: await tools[tool](input || {}) }; } };
@@ -557,7 +561,7 @@ function deleteDoc(path) {
   return withTimeout(db.doc(path).delete(), 15000).then(() => { dirty.delete(path); idbDel("docs", path); setNet(true); }).catch(() => { setNet(false); scheduleSync(); }).finally(updSync);
 }
 function saveSoon(path, get, ms) { clearTimeout(debT[path]); debT[path] = setTimeout(() => { delete debT[path]; saveDoc(path, get()); }, ms || 600); }
-const saveInsp = i => { i.updated = Date.now(); saveSoon("inspections/" + i.id, () => i); };
+const saveInsp = i => { i.updated = Date.now(); if (i.published && i.published.id && !state.busy.pdf) { i.pubDirty = true; autoPub(i); } saveSoon("inspections/" + i.id, () => i); };
 const saveSettings = () => saveSoon("config/settings", () => state.settings, 500);
 // photos that still need to reach Claude's storage or Google Drive
 function allPhotos(i) { const out = []; if (i.cover) out.push([i.cover, "Cover photo"]); (i.sections || []).forEach(s => s.items.forEach(it => it.comments.forEach(cm => cm.photos.forEach(ph => out.push([ph, it.name]))))); return out; }
@@ -586,7 +590,7 @@ async function syncAll() {
   syncing = false; updSync(); softRender();
   if (dirty.size || pendingCounts().photos) scheduleSync();
 }
-window.addEventListener("online", () => { setNet(true); syncAll(); });
+window.addEventListener("online", () => { setNet(true); syncAll(); flushPayments(); checkAutoPubs(); });
 window.addEventListener("offline", () => setNet(false));
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncAll(); });
 
@@ -637,7 +641,7 @@ async function boot() {
   [sample, mcp, assets, downloads] = await Promise.all([claude.use("sample"), claude.use("mcp"), claude.use("assets"), claude.use("downloads")]);
   softRender();
   setTimeout(syncAll, 2500);
-  if (mcp) setTimeout(() => pullQueue(true), 1500);
+  if (mcp) { setTimeout(() => pullQueue(true), 1500); setInterval(() => { if (document.visibilityState === "visible" && navigator.onLine !== false && !state.busy.pull) pullQueue(true); }, 180000); document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !state.busy.pull) setTimeout(() => pullQueue(true), 1200); }); setTimeout(checkAutoPubs, 4000); }
 }
 async function loadLocalBlobs() {
   let n = 0;
@@ -698,11 +702,15 @@ async function pullQueue(quiet) {
       const id = "j_" + String(job.jobId).replace(/[^a-z0-9_-]/gi, "");
       const have = curInsp(id);
       const base = { jobId: job.jobId, number: String(job.number || ""), project: String(job.project || "Home inspection"), client: { name: String(job.client && job.client.name || ""), email: String(job.client && job.client.email || ""), phone: String(job.client && job.client.phone || "") }, address: String(job.address || ""), town: String(job.town || ""), when: String(job.when || ""), services: Array.isArray(job.services) ? job.services.map(String).slice(0, 12) : [], driveRoot: String(job.driveRoot || "") };
-      const stOf = (v, at) => v && typeof v === "object" ? { on: !!(v.signed || v.paid || v.done), at: v.at || v.date || null, how: v.how || v.method || "" } : { on: !!v, at: at || null, how: "" };
+      const stOf = (v, at) => v && typeof v === "object" ? { on: !!(v.signed || v.paid || v.done), at: v.at || v.date || null, how: v.how || v.method || "", by: v.by || v.signerName || "", url: v.url || v.pdfUrl || "" } : { on: !!v, at: at || null, how: "", by: "", url: "" };
       const sg = stOf(job.agreement !== undefined ? job.agreement : job.agreementSigned, job.agreementAt), pd = stOf(job.paid !== undefined ? job.paid : job.payment, job.paidAt);
       const toMs = t => { const d = t ? new Date(t).getTime() : NaN; return isNaN(d) ? Date.now() : d; };
-      const applySt = I => { if (sg.on && !(I.agreement || {}).signed) I.agreement = { signed: true, at: toMs(sg.at), src: "office" }; if (pd.on && !(I.payment || {}).paid) I.payment = { paid: true, at: toMs(pd.at), how: String(pd.how || ""), src: "office" }; };
-      if (have) { Object.assign(have, base); applySt(have); if (have.deletedAt) delete have.deletedAt; saveInsp(have); updated++; }
+      const applySt = I => {
+        if (sg.on && (!(I.agreement || {}).signed || I.agreement.src === "office" || sg.url)) I.agreement = { signed: true, at: toMs(sg.at), src: "office", by: String(sg.by || ""), url: /^https:\/\//.test(sg.url) ? sg.url : "" };
+        if (pd.on && (!(I.payment || {}).paid || I.payment.src === "office")) I.payment = { paid: true, at: toMs(pd.at), how: String(pd.how || ""), src: "office" };
+      };
+      if (have && job.statusOnly) { applySt(have); saveInsp(have); updated++; }
+      else if (have) { Object.assign(have, base); applySt(have); if (have.deletedAt) delete have.deletedAt; saveInsp(have); updated++; }
       else { const n = newInspection(Object.assign({ id }, base)); applySt(n); state.list.push(n); saveDoc("inspections/" + id, n); added++; }
       if (job.driveRoot && !S().driveRoot) S().driveRoot = String(job.driveRoot);
       seen.push(f.id);
@@ -713,6 +721,36 @@ async function pullQueue(quiet) {
   state.busy.pull = false; render();
 }
 
+// ---------- Office link: agreement & payment status ----------
+// Office's script rewrites "PHI-JOB <jobId>.txt" when the client signs or Office marks it paid; we re-read it here.
+// A payment marked here goes to Office as "PHI-PAY <jobId> <time>.txt" in the Inspector Queue folder.
+async function flushPayments() {
+  if (!mcp || navigator.onLine === false) return;
+  for (const i of state.list) {
+    const p = i.payment || {};
+    if (!i.jobId || !p.paid || p.src !== "manual" || p.sentToOffice) continue;
+    try {
+      const root = i.driveRoot || S().driveRoot; if (!root) continue;
+      const q = await ensureFolder("Inspector Queue", root);
+      await mcp.callTool("Google Drive", "create_file", { title: "PHI-PAY " + i.jobId + " " + Date.now() + ".txt", contentMimeType: "text/plain", textContent: JSON.stringify({ kind: "pilon-payment", v: 1, jobId: i.jobId, method: p.how || "Other", date: new Date(p.at || Date.now()).toISOString().slice(0, 10), at: new Date(p.at || Date.now()).toISOString() }), parentId: q, disableConversionToGoogleType: true });
+      p.sentToOffice = Date.now(); saveDoc("inspections/" + i.id, i);
+    } catch (e) { break; }
+  }
+}
+// ---------- published report: same file, updated automatically after edits ----------
+const pubSig = i => { let s = JSON.stringify({ a: i.address, t: i.town, w: i.when, c: i.client, f: i.facts, su: i.summary, ag: i.agents, cv: i.cover && i.cover.id, x: i.sections.map(sec => sec.items.map(it => [it.st, it.info, it.comments.map(cm => [cm.sev, cm.title, cm.text, cm.photos.map(p => p.id + ":" + (p.edit ? JSON.stringify(p.edit) : ""))])])) }), h = 5381; for (let k = 0; k < s.length; k++) h = ((h << 5) + h + s.charCodeAt(k)) | 0; return String(h); };
+const autoPubT = {};
+function autoPub(i) {
+  if (!i.published || !i.published.id) return;
+  clearTimeout(autoPubT[i.id]);
+  autoPubT[i.id] = setTimeout(async () => {
+    delete autoPubT[i.id];
+    if (pubSig(i) === i.published.sig) { if (i.pubDirty) { i.pubDirty = false; saveDoc("inspections/" + i.id, i); softRender(); } return; }
+    if (!mcp || navigator.onLine === false || state.busy.pdf) { autoPub(i); return; }
+    await publish(i, "drive", true);
+  }, 45000);
+}
+function checkAutoPubs() { for (const i of state.list) if (i.published && i.published.id && !i.published.sig) { i.published.sig = pubSig(i); saveDoc("inspections/" + i.id, i); } for (const i of state.list) if (i.published && i.published.id && (i.pubDirty || pubSig(i) !== i.published.sig) && !i.deletedAt) { i.pubDirty = true; autoPub(i); } }
 // ---------- photos ----------
 let photoTarget = null;
 async function compress(file, max, q, mime) {
@@ -865,7 +903,7 @@ function vHome() {
   const gone = state.list.filter(i => i.deletedAt).sort((a, b) => b.deletedAt - a.deletedAt);
   if (gone.some(i => Date.now() - i.deletedAt > KEEP_DAYS * DAY)) setTimeout(purgeOld, 0);
   const active = list.filter(i => i.status !== "Published"), done = list.filter(i => i.status === "Published").reverse();
-  const row = i => { const c = counts(i); return `<div class="swrow" data-id="${esc(i.id)}"><button class="swdel" data-action="softDel" data-id="${esc(i.id)}" tabindex="-1">${ico("trash")} Delete</button><a class="row" href="#i-${esc(i.id)}"><div class="grow"><b>${esc(i.address || "No address yet")}</b>${i.town ? `<span class="muted">, ${esc(i.town)}</span>` : ""}<div class="muted sm">${esc(fmtWhen(i.when))} · ${esc(i.client.name || "No client")}${i.number ? " · #" + esc(i.number) : ""}</div><div class="tags">${jobTags(i)}</div>${i.status !== "Published" && c.done ? `<div class="prog" style="margin-top:6px"><i style="width:${Math.round(c.done / c.total * 100)}%"></i></div>` : ""}</div><div class="end"><span class="chip">${esc(i.status)}</span><div class="dots">${dots(c)}</div></div></a></div>`; };
+  const row = i => { const c = counts(i); return `<div class="swrow" data-id="${esc(i.id)}"><button class="swdel" data-action="softDel" data-id="${esc(i.id)}" tabindex="-1">${ico("trash")} Delete</button><a class="row" href="#i-${esc(i.id)}"><div class="grow"><b>${esc(i.address || "No address yet")}</b>${i.town ? `<span class="muted">, ${esc(i.town)}</span>` : ""}<div class="muted sm">${esc(fmtWhen(i.when))} · ${esc(i.client.name || "No client")}${i.number ? " · #" + esc(i.number) : ""}</div><div class="tags">${jobTags(i)}</div>${i.status !== "Published" && c.done ? `<div class="prog" style="margin-top:6px"><i style="width:${Math.round(c.done / c.total * 100)}%"></i></div>` : ""}</div><div class="end"><span class="chip ${i.status === "Published" ? "okc" : ""}">${i.status === "Published" ? ico("check") + " " : ""}${esc(i.status)}${i.status === "Published" && i.pubDirty ? " · updating" : ""}</span><div class="dots">${dots(c)}</div></div></a></div>`; };
   return `<div class="bar"><h2>Inspections</h2><div class="actions">
     ${mcp ? `<button class="btn sm" data-action="pull" ${state.busy.pull ? "disabled" : ""}>${state.busy.pull ? '<span class="spin"></span>' : ico("sync")} Get from Office</button>` : ""}
     <button class="btn sm primary" data-action="new">${ico("plus")} New</button></div></div>
@@ -919,10 +957,12 @@ function vStatusCard(i) {
   const ag = i.agreement || {}, pay = i.payment || {};
   const seg = (act, on, a, b) => `<div class="seg" role="group"><button data-action="${act}" data-v="0" class="${on ? "" : "on"}" aria-pressed="${!on}">${a}</button><button data-action="${act}" data-v="1" class="${on ? "on" : ""}" aria-pressed="${!!on}">${b}</button></div>`;
   return `<section class="card"><h3>Agreement & payment</h3>
-    <div class="strow"><div class="grow"><b>Inspection agreement</b><div class="muted sm">${ag.signed ? "Signed" + (ag.at ? " " + esc(fmtDay(ag.at)) : "") + (ag.src === "office" ? " · from Pilon Office" : "") : "Not signed yet"}</div></div>${seg("agr", ag.signed, "Not signed", "Signed")}</div>
-    <div class="strow"><div class="grow"><b>Payment</b><div class="muted sm">${pay.paid ? "Paid" + (pay.at ? " " + esc(fmtDay(pay.at)) : "") + (pay.how ? " · " + esc(pay.how) : "") + (pay.src === "office" ? " · from Pilon Office" : "") : "Not paid yet"}</div></div>${seg("paid", pay.paid, "Unpaid", "Paid")}</div>
-    ${pay.paid ? fld("How it was paid", "payment.how", pay.how || "", { options: [""].concat(PAY_HOW) }) : ""}
-    ${i.jobId ? `<p class="hint">Re-send the job from Pilon Office and tap Get from Office to bring its status over.</p>` : ""}
+    ${ag.signed && ag.src === "office" ? `<div class="okbox"><b>${ico("check")} Agreement signed${ag.by ? " by " + esc(ag.by) : ""}</b><div class="sm">${esc(fmtDay(ag.at))} · signed online${ag.url ? ` · <a href="${esc(ag.url)}" target="_blank" rel="noopener">Open signed agreement</a>` : ""}</div></div>`
+      : `<div class="strow"><div class="grow"><b>Inspection agreement</b><div class="muted sm">${ag.signed ? "Signed" + (ag.at ? " " + esc(fmtDay(ag.at)) : "") : "Not signed yet - it turns to Signed here when the client signs Office's online agreement"}</div></div>${seg("agr", ag.signed, "Not signed", "Signed")}</div>`}
+    ${pay.paid ? `<div class="okbox"><div class="bar"><div><b>${ico("check")} Payment received</b><div class="sm">${esc(fmtDay(pay.at))}${pay.how ? " · " + esc(pay.how) : ""}${pay.src === "office" ? " · from Pilon Office" : pay.sentToOffice ? " · sent to Office" : i.jobId ? " · sending to Office…" : ""}</div></div><button class="btn sm ghost" data-action="payUndo">Undo</button></div></div>`
+      : state.payPick === i.id ? `<p class="sm" style="margin:8px 0 4px"><b>How did they pay?</b></p><div class="paygrid">${PAY_HOW.map(m => `<button class="btn" data-action="payHow" data-v="${esc(m)}">${esc(m)}</button>`).join("")}</div><button class="btn sm ghost" data-action="payCancel">Cancel</button>`
+      : `<button class="btn paygo" data-action="payOpen">${ico("check")} Payment received</button>`}
+    ${i.jobId ? `<p class="hint">Signing and payments recorded in Pilon Office show up here on their own when the app is open and online.</p>` : ""}
   </section>`;
 }
 function vInsp(i) {
@@ -1020,9 +1060,10 @@ function vReport(i) {
     ${fld("Opening summary for the client", "summary", i.summary, { area: true, rows: 5, ph: "Overall condition and the key items." })}</section>
   <section class="card"><h3>Make the report</h3>
     <p class="hint">Builds a PDF with a cover, summary of findings, each section with photos, and your limitations. It's saved to this job's folder in Google Drive${i.number ? " where Pilon Office picks it up" : ""}.</p>
-    <div class="actions"><button class="btn primary" data-action="publish" ${state.busy.pdf ? "disabled" : ""}>${state.busy.pdf ? '<span class="spin"></span> ' + esc(state.busy.pdf) : ico("doc") + " Make PDF & save to Drive"}</button>
+    <div class="actions"><button class="btn primary" data-action="publish" ${state.busy.pdf ? "disabled" : ""}>${state.busy.pdf ? '<span class="spin"></span> ' + esc(state.busy.pdf) : ico("doc") + (pub ? " Update published report" : " Publish report (PDF to Drive)")}</button>
     ${downloads ? `<button class="btn" data-action="dl" ${state.busy.pdf ? "disabled" : ""}>${ico("down")} Download PDF</button>` : ""}</div>
-    ${pub ? `<div class="banner">Saved ${esc(new Date(pub.at).toLocaleString("en-CA"))} · <a href="${esc(pub.url.startsWith("https://") ? pub.url : "#")}" target="_blank" rel="noopener">Open in Drive</a>${pub.shared ? " · shared with " + esc(pub.shared) : ""}</div>
+    ${pub ? `<div class="okbox"><b>${ico("check")} Published</b> ${esc(new Date(pub.at).toLocaleString("en-CA", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${pub.updatedAt && pub.updatedAt !== pub.at ? ` · updated ${esc(new Date(pub.updatedAt).toLocaleString("en-CA", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}` : ""}
+      <div class="sm">${pub.sig && (i.pubDirty || pubSig(i) !== pub.sig) ? (state.busy.pdf ? "Updating the published report…" : `Changes since publishing - the report updates itself about a minute after you stop editing. <button class="btn sm" data-action="pubNow">Update now</button>`) : "Up to date. Edits you make now update this same report automatically."} · <a href="${esc(pub.url.startsWith("https://") ? pub.url : "#")}" target="_blank" rel="noopener">Open in Drive</a>${pub.shared ? " · shared with " + esc(pub.shared) : ""}</div></div>
     <div class="actions">${i.client.email ? `<button class="btn" data-action="share">${ico("share")} Share with ${esc(i.client.email)}</button>` : `<p class="hint">Add the client's email on the Details tab to share the report from here.</p>`}</div>` : ""}
   </section>
   <section class="paper" aria-label="Report preview">
@@ -1225,6 +1266,11 @@ document.addEventListener("click", async e => {
     else if (act === "brandPhoto") { photoTarget = { kind: "brand", field: a.dataset.v === "logo" ? "logo" : "mePhoto" }; $("#photoIn").click(); }
     else if (act === "brandRm") { const f = a.dataset.v === "logo" ? "logo" : "mePhoto"; S()[f] = null; saveSettings(); render(); }
     else if (act === "agr") { const on = a.dataset.v === "1"; i.agreement = on ? { signed: true, at: (i.agreement || {}).signed ? i.agreement.at : Date.now(), src: "manual" } : { signed: false }; saveInsp(i); render(); }
+    else if (act === "payOpen") { state.payPick = i.id; render(); }
+    else if (act === "payCancel") { state.payPick = null; render(); }
+    else if (act === "payHow") { i.payment = { paid: true, at: Date.now(), how: a.dataset.v, src: "manual" }; state.payPick = null; saveDoc("inspections/" + i.id, i); render(); toast("Payment received: " + a.dataset.v + (i.jobId ? ". Pilon Office will mark the invoice paid." : ".")); flushPayments().then(softRender); }
+    else if (act === "payUndo") { if (!a.dataset.sure) { a.dataset.sure = 1; a.textContent = "Tap again"; return; } i.payment = { paid: false }; saveDoc("inspections/" + i.id, i); render(); }
+    else if (act === "pubNow") publish(i, "drive", true);
     else if (act === "paid") { const on = a.dataset.v === "1", p0 = i.payment || {}; i.payment = on ? { paid: true, at: p0.paid ? p0.at : Date.now(), how: p0.how || "", src: "manual" } : { paid: false }; saveInsp(i); render(); }
     else if (act.startsWith("sa:") && window.__SA) { await window.__SA.action(act.slice(3), a, { toast, render, syncAll, state, allPhotos, idbDel, saveInsp, saveDoc }); }
     else if (act === "editPh") { if (a.dataset.which === "cover") openEditor(i, { cover: true }); else openEditor(i, { s, k, c, p: +a.dataset.p }, photoWheres(i, s)); }
@@ -1698,17 +1744,23 @@ async function buildPdf(i) {
   return doc.output("blob");
 }
 function reportName(i) { return safeName(`Inspection Report - ${i.number ? i.number + " - " : ""}${i.address || "property"}`) + ".pdf"; }
-async function publish(i, how) {
-  state.busy.pdf = "Building PDF…"; render();
+async function publish(i, how, auto) {
+  if (state.busy.pdf) return;
+  const was = i.published && i.published.id ? i.published : null;
+  state.busy.pdf = was ? "Updating report…" : "Building PDF…"; render();
   try {
     const blob = await buildPdf(i);
     if (how === "download") { if (!downloads) throw { message: "Downloads aren't available here." }; await downloads.save({ filename: reportName(i), data: blob }); toast("PDF ready."); }
     else {
       if (!mcp) throw { message: "Google Drive isn't connected here - use Download PDF." };
-      state.busy.pdf = "Saving to Drive…"; render();
-      const up = await uploadToDrive(blob, reportName(i), "application/pdf", await inspFolder(i));
-      i.published = { id: up.id, url: up.url, at: Date.now(), shared: "" }; i.status = "Published"; saveInsp(i);
-      toast("Report saved to Google Drive.");
+      state.busy.pdf = was ? "Updating report in Drive…" : "Saving to Drive…"; render();
+      const sig = pubSig(i);
+      let up = null;
+      if (was) { try { const r = await mcp.callTool("Google Drive", "update_file_content", { fileId: was.id, contentMimeType: "application/pdf", base64Content: (await blobToDataURL(blob)).split(",")[1] }); const p = r.payload || {}; if (p.id) up = { id: p.id, url: p.viewUrl || was.url }; } catch (x) { up = null; } }
+      if (!up) up = await uploadToDrive(blob, reportName(i), "application/pdf", await inspFolder(i));
+      i.published = { id: up.id, url: up.url, at: was && up.id === was.id ? was.at : Date.now(), updatedAt: Date.now(), version: was && up.id === was.id ? (was.version || 1) + 1 : 1, shared: was && up.id === was.id ? was.shared || "" : "", sig };
+      i.status = "Published"; i.pubDirty = false; i.updated = Date.now(); saveDoc("inspections/" + i.id, i);
+      toast(was ? (up.id === was.id ? "Report updated - the same link now shows the latest version." : "Report re-saved to Google Drive.") : "\u2713 Report published to Google Drive.");
     }
   } catch (e) { toast(e && e.message && !e.code ? e.message : mcpMsg(e), "err"); console.error(e); }
   state.busy.pdf = false; render();
