@@ -709,9 +709,26 @@ async function pullQueue(quiet) {
         if (sg.on && (!(I.agreement || {}).signed || I.agreement.src === "office" || sg.url)) I.agreement = { signed: true, at: toMs(sg.at), src: "office", by: String(sg.by || ""), url: /^https:\/\//.test(sg.url) ? sg.url : "" };
         if (pd.on && (!(I.payment || {}).paid || I.payment.src === "office")) I.payment = { paid: true, at: toMs(pd.at), how: String(pd.how || ""), src: "office" };
       };
+      // Booked in Office: house facts, buyer's/seller's agents and extra people come along with the job
+      const applyBooking = I => {
+        const fx = job.facts || {}; I.facts = I.facts || {};
+        for (const k of ["built", "sqft"]) if (fx[k] && !I.facts[k]) I.facts[k] = String(fx[k]);
+        if (fx.foundation && !I.foundation) I.foundation = String(fx.foundation);
+        if (Array.isArray(job.people)) I.people = job.people.filter(x => x && (x.name || x.email)).map(x => ({ name: String(x.name || ""), email: String(x.email || ""), phone: String(x.phone || ""), role: String(x.role || "") }));
+        const ags = job.agents || {}; I.agents = I.agents || {};
+        for (const role of Object.keys(ROLES)) {
+          const a = ags[role]; if (!a || I.agents[role]) continue;
+          const em = String(a.email || "").trim().toLowerCase(), nm = [a.first, a.last].filter(Boolean).join(" ").trim().toLowerCase();
+          if (!em && !nm) continue;
+          let ag = state.agents.find(x => (em && String(x.email || "").trim().toLowerCase() === em) || (nm && agName(x).toLowerCase() === nm));
+          if (!ag) { ag = { id: "a" + uid(), first: String(a.first || ""), last: String(a.last || ""), agency: String(a.agency || ""), phone: String(a.phone || ""), email: String(a.email || ""), created: Date.now(), fromOffice: true }; state.agents.push(ag); saveDoc("agents/" + ag.id, ag); }
+          else { let ch = false; for (const k of ["agency", "phone", "email"]) if (!ag[k] && a[k]) { ag[k] = String(a[k]); ch = true; } if (ch) saveDoc("agents/" + ag.id, ag); }
+          I.agents[role] = agentSnap(ag);
+        }
+      };
       if (have && job.statusOnly) { applySt(have); saveInsp(have); updated++; }
-      else if (have) { Object.assign(have, base); applySt(have); if (have.deletedAt) delete have.deletedAt; saveInsp(have); updated++; }
-      else { const n = newInspection(Object.assign({ id }, base)); applySt(n); state.list.push(n); saveDoc("inspections/" + id, n); added++; }
+      else if (have) { Object.assign(have, base); applySt(have); applyBooking(have); if (have.deletedAt) delete have.deletedAt; saveInsp(have); updated++; }
+      else { const n = newInspection(Object.assign({ id }, base)); applySt(n); applyBooking(n); state.list.push(n); saveDoc("inspections/" + id, n); added++; }
       if (job.driveRoot && !S().driveRoot) S().driveRoot = String(job.driveRoot);
       seen.push(f.id);
     }
@@ -1666,7 +1683,7 @@ async function buildPdf(i) {
   const coverBlob = i.cover && await photoBlob(i.cover);
   if (coverBlob) { const ch = 268; try { doc.addImage(await cropData(coverBlob, CW, ch), "JPEG", M, y, CW, ch); y += ch + 14; } catch (x) {} }
   para(i.address + (i.town ? ", " + i.town : ""), 20, "bold", [20, 22, 26]); y += 2;
-  const kv = [["Client", i.client.name], ["Date", fmtWhen(i.when)], ["Inspector", s.inspector + (s.cert ? " (" + s.cert + ")" : "")], ["Office job #", i.number]].concat(detailsText(i), [["Year built", i.facts.built ? "c. " + i.facts.built : ""], ["Size", i.facts.sqft ? i.facts.sqft + " sq ft" : ""], ["Utilities", i.facts.utilities]]).filter(r => r[1]);
+  const kv = [["Client", [i.client.name].concat((i.people || []).map(x => x.name)).filter(Boolean).join(", ")], ["Date", fmtWhen(i.when)], ["Inspector", s.inspector + (s.cert ? " (" + s.cert + ")" : "")], ["Office job #", i.number]].concat(detailsText(i), [["Year built", i.facts.built ? "c. " + i.facts.built : ""], ["Size", i.facts.sqft ? i.facts.sqft + " sq ft" : ""], ["Utilities", i.facts.utilities]]).filter(r => r[1]);
   const colW = (CW - 16) / 2;
   doc.setFontSize(9.5);
   for (let q = 0; q < kv.length; q += 2) { need(15); for (let c = 0; c < 2; c++) { const r = kv[q + c]; if (!r) continue; const x = M + c * (colW + 16); doc.setFont("helvetica", "bold"); doc.setTextColor(104, 112, 122); doc.text(r[0], x, y + 10); doc.setFont("helvetica", "normal"); doc.setTextColor(34); doc.text(doc.splitTextToSize(String(r[1]), colW - 92)[0], x + 92, y + 10); } y += 15; }
